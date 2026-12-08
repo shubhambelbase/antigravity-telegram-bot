@@ -35,3 +35,8 @@ Provide a secure, reliable, autonomous Telegram bot interface to control the Goo
 - Win32 console injection (`AttachConsole` + `WriteConsoleInputW`) runs in an isolated worker subprocess (`python -m execution.console_injector --worker`) so the daemon never detaches its own console via `FreeConsole()` and `CTRL_C_EVENT` cannot terminate the bot.
 - Headless execution uses `agy -p --output-format stream-json` for structured NDJSON progress/tool events and deterministic `conversation_id` capture, with process-tree cleanup on cancel/timeout.
 - Unclaimed `/claim` setup requires a locally generated 6-digit pairing PIN (`PAIRING_PIN` or `.tmp/pairing_code.txt`) to prevent unauthorized pairing before the owner claims the bot.
+
+## Learnings (2026-12-08)
+- `asyncio.create_subprocess_exec` defaults to a 64 KiB `StreamReader` line limit, which fails on large `--output-format stream-json` payloads; pass `limit=10 * 1024 * 1024` and keep a local `proc` reference in `execute_prompt()` so concurrent `cancel()` calls never cause `NoneType` wait errors.
+- `TranscriptWatcher._read_new_lines()` must track raw byte offsets in binary mode (`"rb"`) so UTF-8 replacement characters (`\ufffd`) cannot shift cursor positions, and `mark_conv_caught_up()` must synchronize with `_watch_loop` via `_state_lock` and `_suppressed_convs`.
+- Unclaimed `/claim` needs brute-force lockout + PIN rotation after repeated failures, and non-private chats must be rejected in `check_auth()`.

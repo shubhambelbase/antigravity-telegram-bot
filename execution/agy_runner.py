@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 SAFE_CONV_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
 MAX_TAIL_READ_BYTES = 1024 * 1024  # 1 MiB tail cap for large transcripts
 MAX_SAFE_OUTPUT_CHARS = 500_000
+DEFAULT_STREAM_LIMIT = 10 * 1024 * 1024  # 10 MiB line buffer for stream-json NDJSON
+MAX_WIN_CMD_PROMPT_CHARS = 30_000
 
 
 @dataclass
@@ -68,24 +70,39 @@ def _kill_process_tree(proc: Optional[asyncio.subprocess.Process]) -> None:
     """Terminates a subprocess and all of its recursive child processes cleanly."""
     if not proc or proc.pid is None:
         return
+    children = []
     try:
         parent = psutil.Process(proc.pid)
         children = parent.children(recursive=True)
-        for child in children:
-            try:
-                child.kill()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         pass
+
     try:
         proc.kill()
     except ProcessLookupError:
         pass
 
+    for child in children:
+        try:
+            child.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    if children:
+        try:
+            psutil.wait_procs(children, timeout=2.0)
+        except Exception:
+            pass
+
 
 class AntigravityRunner:
-    def __init__(self, agy_path: Optional[str] = None, default_workspace: Optional[str] = None):
+    def __init__(
+        self,
+        agy_path: Optional[str] = None,
+        default_workspace: Optional[str] = None,
+        brain_dir: Optional[str] = None,
+        recent_workspaces_file: Optional[str] = None,
+    ):
         self.agy_path = (
             agy_path
             or shutil.which("agy")
@@ -96,17 +113,29 @@ class AntigravityRunner:
         self.conversation_id: Optional[str] = None
         self.current_process: Optional[asyncio.subprocess.Process] = None
         self._lock = asyncio.Lock()
+        self._starting = False
         self._cancelled = False
-        self.brain_dir = os.path.expanduser(r"~/.gemini/antigravity-cli/brain")
+        self.brain_dir = os.path.abspath(os.path.expanduser(brain_dir or r"~/.gemini/antigravity-cli/brain"))
+        self._custom_recent_workspaces_file = recent_workspaces_file
         self.recent_workspaces: List[str] = []
         self._load_recent_workspaces()
         self._record_workspace(self.workspace_dir)
 
     @property
     def is_running(self) -> bool:
-        return self.current_process is not None and self.current_process.returncode is None
+        return self._starting or (self.current_process is not None and self.current_process.returncode is None)
+
+    def check_agy_available(self) -> bool:
+        """Returns True if the configured agy executable exists on disk or in PATH."""
+        if not self.agy_path:
+            return False
+        if os.path.isfile(self.agy_path):
+            return True
+        return shutil.which(self.agy_path) is not None
 
     def _recent_workspaces_file(self) -> str:
+        if self._custom_recent_workspaces_file:
+            return self._custom_recent_workspaces_file
         return os.path.join(os.path.dirname(os.path.dirname(__file__)), ".tmp", "recent_workspaces.json")
 
     def _load_recent_workspaces(self) -> None:
@@ -283,7 +312,10 @@ class AntigravityRunner:
         if not os.path.isdir(self.brain_dir):
             return []
 
-        conv_dirs = [d for d in glob.glob(os.path.join(self.brain_dir, "*")) if os.path.isdir(d)]
+        try:
+            conv_dirs = [entry.path for entry in os.scandir(self.brain_dir) if entry.is_dir()]
+        except OSError:
+            conv_dirs = [d for d in glob.glob(os.path.join(self.brain_dir, "*")) if os.path.isdir(d)]
         conv_dirs.sort(key=self._get_conversation_mtime, reverse=True)
 
         results: List[ConversationInfo] = []
@@ -456,6 +488,21 @@ class AntigravityRunner:
                 error_message="Another command is currently executing. Use /stop first.",
             )
 
+        if os.name == "nt":
+            is_batch = str(self.agy_path or "").lower().endswith((".cmd", ".bat"))
+            max_chars = 7500 if is_batch else MAX_WIN_CMD_PROMPT_CHARS
+            if len(prompt) > max_chars:
+                return RunResult(
+                    returncode=-1,
+                    full_output="",
+                    error_message=(
+                        f"Prompt is too long ({len(prompt)} chars) for Windows CLI arguments "
+                        f"(limit ~{max_chars} chars). Please shorten or split your request."
+                    ),
+                    conversation_id=self.conversation_id,
+                )
+
+        self._starting = True
         self._cancelled = False
         cmd = [
             self.agy_path,
@@ -501,20 +548,24 @@ class AntigravityRunner:
             except Exception:
                 pass
 
+        proc: Optional[asyncio.subprocess.Process] = None
         try:
-            self.current_process = await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=DEFAULT_STREAM_LIMIT,
                 cwd=self.workspace_dir,
                 env=os.environ.copy(),
             )
+            self.current_process = proc
+            self._starting = False
 
             async def read_stdout() -> None:
                 nonlocal result_response, result_status, result_error, finished_reason, total_chars
-                assert self.current_process and self.current_process.stdout
+                assert proc and proc.stdout
                 while True:
-                    line = await self.current_process.stdout.readline()
+                    line = await proc.stdout.readline()
                     if not line:
                         break
                     decoded = line.decode("utf-8", errors="replace")
@@ -587,9 +638,9 @@ class AntigravityRunner:
                             result_response = res_obj.get("response")
 
             async def read_stderr() -> None:
-                assert self.current_process and self.current_process.stderr
+                assert proc and proc.stderr
                 while True:
-                    line = await self.current_process.stderr.readline()
+                    line = await proc.stderr.readline()
                     if not line:
                         break
                     decoded = line.decode("utf-8", errors="replace")
@@ -601,14 +652,13 @@ class AntigravityRunner:
                     asyncio.gather(read_stdout(), read_stderr()),
                     timeout=timeout,
                 )
-                await self.current_process.wait()
+                await proc.wait()
             except asyncio.TimeoutError:
-                _kill_process_tree(self.current_process)
-                if self.current_process:
-                    try:
-                        await self.current_process.wait()
-                    except Exception:
-                        pass
+                _kill_process_tree(proc)
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
                 partial = result_response or "".join(streamed_deltas) or "".join(plain_fallback_lines)
                 return RunResult(
                     returncode=-1,
@@ -617,7 +667,7 @@ class AntigravityRunner:
                     conversation_id=self.conversation_id,
                 )
 
-            returncode = self.current_process.returncode if self.current_process else -1
+            returncode = proc.returncode if proc.returncode is not None else -1
             final_output = (
                 result_response
                 if result_response is not None
@@ -659,4 +709,5 @@ class AntigravityRunner:
                 conversation_id=self.conversation_id,
             )
         finally:
+            self._starting = False
             self.current_process = None

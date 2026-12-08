@@ -295,3 +295,103 @@ def test_runner_execute_prompt_handles_error_status(monkeypatch, tmp_path):
     res = asyncio.run(runner.execute_prompt("hi"))
     assert res.error_message == "invalid model selection"
     assert res.returncode == 1
+
+
+def test_runner_handles_large_ndjson_line_over_64kb(monkeypatch, tmp_path):
+    import asyncio
+    import json
+    from execution.agy_runner import DEFAULT_STREAM_LIMIT
+
+    huge_payload = "X" * 120_000
+
+    class FakeStream:
+        def __init__(self, lines):
+            self._lines = [l.encode("utf-8") for l in lines]
+
+        async def readline(self):
+            return self._lines.pop(0) if self._lines else b""
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 222
+            self.stdout = FakeStream([
+                json.dumps({
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "big-line-conv",
+                        "status": "SUCCESS",
+                        "response": huge_payload,
+                    },
+                }) + "\n"
+            ])
+            self.stderr = FakeStream([])
+            self.returncode = None
+
+        async def wait(self):
+            self.returncode = 0
+            return 0
+
+        def kill(self):
+            pass
+
+    seen_limit = []
+
+    async def fake_exec(*cmd, **kwargs):
+        seen_limit.append(kwargs.get("limit"))
+        return FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    runner = AntigravityRunner(agy_path="agy.exe", default_workspace=str(tmp_path))
+    res = asyncio.run(runner.execute_prompt("big"))
+    assert seen_limit == [DEFAULT_STREAM_LIMIT]
+    assert len(res.full_output) == 120_000
+    assert res.error_message is None
+
+
+def test_runner_cancel_race_preserves_cancelled_state(monkeypatch, tmp_path):
+    import asyncio
+
+    class BlockingStream:
+        async def readline(self):
+            await asyncio.sleep(0.1)
+            return b""
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 333
+            self.stdout = BlockingStream()
+            self.stderr = BlockingStream()
+            self.returncode = None
+
+        async def wait(self):
+            self.returncode = -9
+            return -9
+
+        def kill(self):
+            self.returncode = -9
+
+    async def fake_exec(*cmd, **kwargs):
+        return FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    runner = AntigravityRunner(agy_path="agy.exe", default_workspace=str(tmp_path))
+
+    async def _run():
+        task = asyncio.create_task(runner.execute_prompt("long task"))
+        await asyncio.sleep(0.02)
+        cancelled = await runner.cancel()
+        assert cancelled is True
+        res = await task
+        assert res.is_cancelled is True
+        assert res.error_message is None
+
+    asyncio.run(_run())
+
+
+def test_runner_windows_prompt_length_guard(monkeypatch, tmp_path):
+    import asyncio
+    monkeypatch.setattr("execution.agy_runner.os.name", "nt")
+    runner = AntigravityRunner(agy_path="agy.cmd", default_workspace=str(tmp_path))
+    res = asyncio.run(runner.execute_prompt("A" * 8000))
+    assert res.returncode == -1
+    assert "too long" in (res.error_message or "").lower()

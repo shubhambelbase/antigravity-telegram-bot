@@ -134,6 +134,13 @@ def capture_win32_gdi() -> Optional[Image.Image]:
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
 
+        try:
+            # Ensure physical pixel metrics on HiDPI Windows displays
+            if hasattr(user32, "SetProcessDPIAware"):
+                user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
         ensure_desktop_access()
 
         left = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN

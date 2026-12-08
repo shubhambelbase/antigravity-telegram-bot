@@ -116,13 +116,21 @@ async def call_with_retry(
             if any(perm in err_lower for perm in ("can't parse entities", "message is too long", "bad request", "chat not found", "blocked")):
                 raise
 
-            retry_match = re.search(r"retry\s+(?:after|in)\s+(\d+)", err_lower)
-            if retry_match:
-                delay = min(15.0, float(int(retry_match.group(1))) + 0.5)
-            elif attempt < attempts:
-                delay = base_delay * (2 ** (attempt - 1))
+            retry_after = getattr(e, "retry_after", None)
+            if retry_after is not None:
+                try:
+                    ra_sec = retry_after.total_seconds() if hasattr(retry_after, "total_seconds") else float(retry_after)
+                    delay = min(15.0, max(0.5, ra_sec) + 0.5)
+                except Exception:
+                    delay = base_delay * (2 ** (attempt - 1))
             else:
-                raise
+                retry_match = re.search(r"retry\s+(?:after|in)\s+(\d+)", err_lower)
+                if retry_match:
+                    delay = min(15.0, float(int(retry_match.group(1))) + 0.5)
+                elif attempt < attempts:
+                    delay = base_delay * (2 ** (attempt - 1))
+                else:
+                    raise
             logger.debug(f"Telegram API call failed (attempt {attempt}/{attempts}): {e}; retrying in {delay:.1f}s")
             await asyncio.sleep(delay)
     assert last_err is not None
@@ -312,7 +320,8 @@ class HybridStreamSession:
                         self._skeleton_paused = True
                         await self._edit_live_message(status="Waiting for terminal...")
                         continue
-                    if now - self._last_edit_time >= max(1.0, self.edit_interval):
+                    skeleton_interval = max(self.edit_interval, 2.5 if self.edit_interval >= 1.0 else self.edit_interval)
+                    if now - self._last_edit_time >= skeleton_interval:
                         await self._edit_live_message()
                     continue
 
@@ -401,6 +410,15 @@ class HybridStreamSession:
             else:
                 raise
 
+    async def _stop_flush_loop(self) -> None:
+        self._is_active = False
+        if self._flush_task and not self._flush_task.done():
+            self._flush_task.cancel()
+            try:
+                await self._flush_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
     async def complete(
         self,
         final_status: str = "Completed",
@@ -408,9 +426,7 @@ class HybridStreamSession:
         full_output: Optional[str] = None,
     ):
         """Lifecycle Step 5: Update live message with final status and send separate event notification."""
-        self._is_active = False
-        if self._flush_task and not self._flush_task.done():
-            self._flush_task.cancel()
+        await self._stop_flush_loop()
 
         self._status = final_status
         self.progress.complete()
@@ -442,9 +458,7 @@ class HybridStreamSession:
 
     async def fail(self, error_message: str):
         """Important Event: Updates live message to Failed and sends separate error notification."""
-        self._is_active = False
-        if self._flush_task and not self._flush_task.done():
-            self._flush_task.cancel()
+        await self._stop_flush_loop()
 
         self._status = "Failed"
         self.progress.record_fixing(error_message[:40])
@@ -462,9 +476,7 @@ class HybridStreamSession:
 
     async def cancel(self):
         """Important Event: Updates live message to Cancelled and sends cancellation notification."""
-        self._is_active = False
-        if self._flush_task and not self._flush_task.done():
-            self._flush_task.cancel()
+        await self._stop_flush_loop()
 
         self._status = "Cancelled"
         await self._edit_live_message(status="Cancelled")
@@ -487,16 +499,22 @@ class TerminalStreamManager:
     def get_session(self, chat_id: int) -> Optional[HybridStreamSession]:
         return self._sessions.get(chat_id)
 
+    def cleanup_inactive_sessions(self) -> None:
+        """Removes finished sessions from memory to prevent unbounded retention."""
+        for cid in [k for k, sess in self._sessions.items() if not sess.is_active]:
+            self._sessions.pop(cid, None)
+
     async def start_session(
         self,
         chat_id: int,
         title: str = "Antigravity Session",
         initial_status: str = "Starting",
         initial_prompt: Optional[str] = None,
-        edit_interval: float = 1.0,
+        edit_interval: float = 1.5,
         buffer_debounce: float = 0.5,
         skeleton_timeout: float = 45.0,
     ) -> HybridStreamSession:
+        self.cleanup_inactive_sessions()
         prev = self._sessions.get(chat_id)
         if prev and prev.is_active:
             await prev.complete(final_status="Superseded")
@@ -522,3 +540,8 @@ class TerminalStreamManager:
         session = self._sessions.pop(chat_id, None)
         if session and session.is_active:
             await session.complete(final_status="Closed")
+
+    async def close_all_sessions(self) -> None:
+        """Cancels or closes all active sessions during bot shutdown."""
+        for chat_id in list(self._sessions.keys()):
+            await self.close_session(chat_id)

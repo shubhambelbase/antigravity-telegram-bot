@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import psutil
 from dotenv import load_dotenv
 from telegram import (
+    BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -55,6 +56,7 @@ from execution.autostart import disable_autostart, enable_autostart, is_autostar
 from execution.console_injector import (
     find_interactive_agy_pid,
     get_agy_process_conv_id,
+    get_conversation_workspace_map,
     get_workspace_for_conversation,
     inject_special_key,
     inject_text_to_agy,
@@ -86,6 +88,23 @@ _logging_configured = False
 _single_instance_mutex_handle: Optional[int] = None
 _active_pairing_pin: Optional[str] = None
 _desired_sync_enabled: bool = True
+_claim_attempts: Dict[int, List[float]] = {}
+_claim_lockout_until: Dict[int, float] = {}
+_prompt_locks: Dict[int, asyncio.Lock] = {}
+_last_network_warn_ts: float = 0.0
+_suppressed_network_warns: int = 0
+
+
+def _get_prompt_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    lock = _prompt_locks.get(key)
+    if lock is None:
+        if len(_prompt_locks) > 16:
+            _prompt_locks.clear()
+        lock = asyncio.Lock()
+        _prompt_locks[key] = lock
+    return lock
 
 
 class SecretRedactionFilter(logging.Filter):
@@ -275,8 +294,10 @@ def get_or_create_pairing_pin() -> str:
     _active_pairing_pin = f"{secrets.randbelow(900000) + 100000}"
     try:
         os.makedirs(os.path.dirname(PAIRING_CODE_FILE), exist_ok=True)
-        with open(PAIRING_CODE_FILE, "w", encoding="utf-8") as f:
+        tmp_pin = f"{PAIRING_CODE_FILE}.tmp"
+        with open(tmp_pin, "w", encoding="utf-8") as f:
             f.write(_active_pairing_pin + "\n")
+        os.replace(tmp_pin, PAIRING_CODE_FILE)
     except Exception as e:
         logger.debug(f"Could not write pairing code file: {e}")
     return _active_pairing_pin
@@ -329,7 +350,13 @@ def is_authorized(user_id: int) -> bool:
 async def check_auth(update: Update) -> bool:
     user = update.effective_user
     msg = update.effective_message
+    chat = getattr(update, "effective_chat", None)
     if not user:
+        return False
+
+    chat_type = getattr(chat, "type", "private")
+    if chat_type and chat_type != "private":
+        logger.warning(f"Ignored non-private chat interaction (type={chat_type}, user={user.id})")
         return False
 
     if not ALLOWED_USER_IDS:
@@ -399,9 +426,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global _active_pairing_pin
     user = update.effective_user
     msg = update.effective_message
     if not user or not msg:
+        return
+
+    chat = getattr(update, "effective_chat", None)
+    chat_type = getattr(chat, "type", "private")
+    if chat_type and chat_type != "private":
         return
 
     if ALLOWED_USER_IDS:
@@ -409,6 +442,16 @@ async def cmd_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🔒 Bot is already claimed and locked down.",
             parse_mode=ParseMode.HTML,
             reply_markup=QUICK_ACTION_KEYBOARD,
+        )
+        return
+
+    now = time.time()
+    lockout_until = _claim_lockout_until.get(user.id, 0.0)
+    if now < lockout_until:
+        wait_sec = int(lockout_until - now) + 1
+        await msg.reply_text(
+            f"⏳ Too many failed pairing attempts. Try again in {wait_sec}s.",
+            parse_mode=ParseMode.HTML,
         )
         return
 
@@ -422,7 +465,18 @@ async def cmd_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
         provided_pin = args[1]
 
     if not provided_pin or not secrets.compare_digest(provided_pin, expected_pin):
-        logger.warning(f"Failed /claim attempt by user {user.id} ({user.username})")
+        attempts = [ts for ts in _claim_attempts.get(user.id, []) if now - ts < 300]
+        attempts.append(now)
+        _claim_attempts[user.id] = attempts
+        if len(attempts) >= 5:
+            _claim_lockout_until[user.id] = now + 60.0
+            _claim_attempts[user.id] = []
+            if not os.getenv("PAIRING_PIN", "").strip():
+                _active_pairing_pin = None
+                get_or_create_pairing_pin()
+            logger.warning(f"Locked out /claim attempts for user {user.id} for 60s and rotated pairing PIN")
+        else:
+            logger.warning(f"Failed /claim attempt by user {user.id} ({user.username})")
         await msg.reply_text(
             f"🔐 <b>Pairing PIN Required</b>\n\n"
             f"Check your local PC console, <code>logs/bot.log</code>, or <code>.tmp/pairing_code.txt</code> "
@@ -431,6 +485,8 @@ async def cmd_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    _claim_attempts.pop(user.id, None)
+    _claim_lockout_until.pop(user.id, None)
     save_claimed_user(user.id)
     await msg.reply_text(
         f"✅ <b>Successfully Paired!</b>\n"
@@ -469,9 +525,10 @@ async def cmd_sessions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
         return
 
-    recents, active_procs = await asyncio.gather(
+    recents, active_procs, conv_ws_map = await asyncio.gather(
         asyncio.to_thread(runner.get_recent_conversations, 5),
         asyncio.to_thread(list_interactive_agy_processes),
+        asyncio.to_thread(get_conversation_workspace_map),
     )
     if not recents:
         await update.effective_message.reply_text(
@@ -486,6 +543,8 @@ async def cmd_sessions(update: Update, context: ContextTypes.DEFAULT_TYPE):
             active_pids[ap["conv_id"]] = ap["pid"]
 
     session_aliases = context.application.bot_data.setdefault("session_aliases", {})
+    if len(session_aliases) > 200:
+        session_aliases.clear()
 
     lines = ["📜 <b>Antigravity Session History:</b>\n"]
     keyboard = []
@@ -494,7 +553,7 @@ async def cmd_sessions(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_active = " <b>[ACTIVE]</b>" if runner.conversation_id == s.conv_id else ""
         live_pid = active_pids.get(s.conv_id)
         if not live_pid:
-            ws = await asyncio.to_thread(get_workspace_for_conversation, s.conv_id)
+            ws = conv_ws_map.get(s.conv_id)
             if ws:
                 for ap in active_procs:
                     ap_conv = ap.get("conv_id")
@@ -685,8 +744,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         else:
             conv_id = data.split("attach:", 1)[1]
 
-        if conv_id and runner.set_conversation(conv_id):
-            save_bot_state()
+        if conv_id and await asyncio.to_thread(runner.set_conversation, conv_id):
+            await asyncio.to_thread(save_bot_state)
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
             except Exception:
@@ -736,12 +795,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif data.startswith("ws:"):
         ws_action = data.split("ws:", 1)[1]
         if ws_action == "up":
-            parent = runner.get_parent_workspace()
+            parent = await asyncio.to_thread(runner.get_parent_workspace)
             if parent:
-                runner.set_workspace(parent)
-                save_bot_state()
+                await asyncio.to_thread(runner.set_workspace, parent)
+                await asyncio.to_thread(save_bot_state)
                 await query.answer(f"Switched to {os.path.basename(parent) or parent}")
-                text, markup = build_workspace_view(runner)
+                text, markup = await asyncio.to_thread(build_workspace_view, runner)
                 await query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
             else:
                 await query.answer("Already at drive root", show_alert=True)
@@ -749,7 +808,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         elif ws_action.startswith("sub:"):
             token = ws_action.split("sub:", 1)[1]
-            subdirs = runner.get_workspace_subdirs(limit=24)
+            subdirs = await asyncio.to_thread(runner.get_workspace_subdirs, 24)
             chosen = None
             for folder in subdirs:
                 if _short_token(folder) == token:
@@ -760,12 +819,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 if 0 <= idx < len(subdirs):
                     chosen = subdirs[idx]
 
-            if chosen and runner.set_workspace(chosen):
-                save_bot_state()
+            if chosen and await asyncio.to_thread(runner.set_workspace, chosen):
+                await asyncio.to_thread(save_bot_state)
                 await query.answer(f"Switched to {chosen}")
             else:
                 await query.answer("Folder list changed; refreshed view", show_alert=True)
-            text, markup = build_workspace_view(runner)
+            text, markup = await asyncio.to_thread(build_workspace_view, runner)
             await query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
             return
 
@@ -785,28 +844,28 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 if 0 <= idx < len(other_recents):
                     chosen = other_recents[idx]
 
-            if chosen and runner.set_workspace(chosen):
-                save_bot_state()
+            if chosen and await asyncio.to_thread(runner.set_workspace, chosen):
+                await asyncio.to_thread(save_bot_state)
                 await query.answer(f"Switched to {os.path.basename(chosen) or chosen}")
             else:
                 await query.answer("Recent workspace unavailable; refreshed", show_alert=True)
-            text, markup = build_workspace_view(runner)
+            text, markup = await asyncio.to_thread(build_workspace_view, runner)
             await query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
             return
 
         elif ws_action == "drives":
             await query.answer()
-            text, markup = build_drives_view(runner)
+            text, markup = await asyncio.to_thread(build_drives_view, runner)
             await query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
             return
 
         elif ws_action.startswith("drive:"):
             letter = ws_action.split("drive:", 1)[1]
             drive_path = f"{letter}:\\"
-            if runner.set_workspace(drive_path):
-                save_bot_state()
+            if await asyncio.to_thread(runner.set_workspace, drive_path):
+                await asyncio.to_thread(save_bot_state)
                 await query.answer(f"Switched to {drive_path}")
-                text, markup = build_workspace_view(runner)
+                text, markup = await asyncio.to_thread(build_workspace_view, runner)
                 await query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
             else:
                 await query.answer(f"Drive {drive_path} not accessible", show_alert=True)
@@ -814,11 +873,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         elif ws_action == "mkdir":
             pending = context.user_data.get("pending_mkdir")
-            if pending and runner.create_and_set_workspace(pending):
+            if pending and await asyncio.to_thread(runner.create_and_set_workspace, pending):
                 context.user_data.pop("pending_mkdir", None)
-                save_bot_state()
+                await asyncio.to_thread(save_bot_state)
                 await query.answer("Directory created!")
-                text, markup = build_workspace_view(runner)
+                text, markup = await asyncio.to_thread(build_workspace_view, runner)
                 await query.edit_message_text(
                     f"📁 <b>Created &amp; switched to workspace:</b>\n<code>{html.escape(runner.workspace_dir)}</code>\n\n{text}",
                     reply_markup=markup,
@@ -830,7 +889,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         elif ws_action == "refresh":
             await query.answer("Refreshed")
-            text, markup = build_workspace_view(runner)
+            text, markup = await asyncio.to_thread(build_workspace_view, runner)
             await query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
             return
 
@@ -846,9 +905,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             if watcher.is_enabled:
                 watcher.pause()
             else:
-                watcher.resume()
+                if hasattr(watcher, "resume_async"):
+                    await watcher.resume_async()
+                else:
+                    watcher.resume()
             sync_enabled = watcher.is_enabled
-            save_bot_state(sync_enabled=sync_enabled)
+            await asyncio.to_thread(save_bot_state, sync_enabled)
             status_text = (
                 "🟢 <b>Live Sync: ENABLED</b>\n<i>PC terminal activity, thoughts, and output are mirrored live to Telegram.</i>"
                 if sync_enabled
@@ -917,8 +979,8 @@ async def cmd_attach(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         chosen_id = target
 
-    if runner.set_conversation(chosen_id):
-        save_bot_state()
+    if await asyncio.to_thread(runner.set_conversation, chosen_id):
+        await asyncio.to_thread(save_bot_state)
         watcher: Optional[TranscriptWatcher] = context.application.bot_data.get("watcher")
         if watcher and runner.conversation_id:
             await watcher.switch_to_conv(runner.conversation_id)
@@ -956,15 +1018,21 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if arg in ("off", "disable", "stop", "pause", "mute"):
         watcher.pause()
     elif arg in ("on", "enable", "start", "resume", "unmute"):
-        watcher.resume()
+        if hasattr(watcher, "resume_async"):
+            await watcher.resume_async()
+        else:
+            watcher.resume()
     else:
         if watcher.is_enabled:
             watcher.pause()
         else:
-            watcher.resume()
+            if hasattr(watcher, "resume_async"):
+                await watcher.resume_async()
+            else:
+                watcher.resume()
 
     sync_enabled = watcher.is_enabled
-    save_bot_state(sync_enabled=sync_enabled)
+    await asyncio.to_thread(save_bot_state, sync_enabled)
     status_text = (
         "🟢 <b>Live Sync: ENABLED</b>\n<i>PC terminal activity, thoughts, and outputs are mirrored live to Telegram.</i>"
         if sync_enabled
@@ -1040,10 +1108,13 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sync_enabled = watcher.is_enabled if watcher else False
     sync_desc = "🟢 Active (Live Mirror)" if sync_enabled else "⚪ Paused (Silent Mode)"
     auto_desc = "🟢 Enabled (Runs on Windows boot)" if autostart_on else "⚪ Disabled"
+    cli_ok = await asyncio.to_thread(runner.check_agy_available)
+    cli_desc = "🟢 Ready" if cli_ok else "⚠️ Binary not found (check AGY_PATH)"
 
     status_msg = (
         f"📊 <b>System &amp; Remote Control Status</b>\n\n"
         f"<b>CLI Connection:</b> {screen_status}\n"
+        f"<b>CLI Binary:</b> {cli_desc}\n"
         f"<b>Agent Status:</b> {agent_state}\n"
         f"<b>Live PC Sync:</b> {sync_desc}\n"
         f"<b>Auto-Start:</b> {auto_desc}\n"
@@ -1205,7 +1276,7 @@ async def cmd_cd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args:
-        text, markup = build_workspace_view(runner)
+        text, markup = await asyncio.to_thread(build_workspace_view, runner)
         await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
         return
 
@@ -1218,9 +1289,9 @@ async def cmd_cd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     target_path = " ".join(context.args).strip('"').strip("'")
-    if runner.set_workspace(target_path):
-        save_bot_state()
-        text, markup = build_workspace_view(runner)
+    if await asyncio.to_thread(runner.set_workspace, target_path):
+        await asyncio.to_thread(save_bot_state)
+        text, markup = await asyncio.to_thread(build_workspace_view, runner)
         header = (
             f"✅ <b>Workspace switched to:</b>\n"
             f"<code>{html.escape(runner.workspace_dir)}</code>\n\n"
@@ -1248,7 +1319,7 @@ async def cmd_pwd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     msg = update.effective_message
     if msg:
-        text, markup = build_workspace_view(runner)
+        text, markup = await asyncio.to_thread(build_workspace_view, runner)
         await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
@@ -1269,9 +1340,9 @@ async def cmd_mkdir(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     target_path = " ".join(context.args).strip('"').strip("'")
-    if runner.create_and_set_workspace(target_path):
-        save_bot_state()
-        text, markup = build_workspace_view(runner)
+    if await asyncio.to_thread(runner.create_and_set_workspace, target_path):
+        await asyncio.to_thread(save_bot_state)
+        text, markup = await asyncio.to_thread(build_workspace_view, runner)
         await msg.reply_text(
             f"📁 <b>Created &amp; switched to workspace:</b>\n<code>{html.escape(runner.workspace_dir)}</code>\n\n{text}",
             parse_mode=ParseMode.HTML,
@@ -1290,7 +1361,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     runner.reset_conversation()
-    save_bot_state()
+    await asyncio.to_thread(save_bot_state)
     await update.effective_message.reply_text(
         "🔄 <b>Conversation session reset.</b>\nNext prompt will start a clean turn.",
         parse_mode=ParseMode.HTML,
@@ -1455,8 +1526,8 @@ async def handle_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
         matched = [s for s in recents if s.conv_id.lower().startswith(cleaned_input)]
         if len(matched) == 1:
             conv_id = matched[0].conv_id
-            if runner.set_conversation(conv_id):
-                save_bot_state()
+            if await asyncio.to_thread(runner.set_conversation, conv_id):
+                await asyncio.to_thread(save_bot_state)
                 watcher = context.application.bot_data.get("watcher")
                 if watcher:
                     await watcher.switch_to_conv(conv_id)
@@ -1469,72 +1540,8 @@ async def handle_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 return
 
-    # 3. Check if an interactive terminal window is open on desktop for the target session or workspace
-    interactive_pid = await asyncio.to_thread(
-        find_interactive_agy_pid,
-        conv_id=runner.conversation_id,
-        workspace=runner.workspace_dir,
-    )
-    reused_session = None
-    if interactive_pid and stream_manager:
-        # Sync to interactive process's active session ID if unbound or updated
-        try:
-            proc_conv = await asyncio.to_thread(get_agy_process_conv_id, psutil.Process(interactive_pid))
-            if proc_conv and (not runner.conversation_id):
-                runner.set_conversation(proc_conv)
-                save_bot_state()
-        except Exception:
-            pass
-
-        session_title = f"Antigravity Live PC Screen (PID {interactive_pid})"
-        session = await stream_manager.start_session(
-            chat_id=chat_id,
-            title=session_title,
-            initial_status="Injecting Prompt...",
-            initial_prompt=_preview_prompt(user_prompt, 120),
-        )
-
-        busy_note = ""
-        if await asyncio.to_thread(is_agy_process_busy, interactive_pid):
-            busy_note = "\n<i>Note: Terminal was busy with active subtasks; waited for idle before injecting.</i>"
-            for _ in range(20):
-                await asyncio.sleep(0.5)
-                if not await asyncio.to_thread(is_agy_process_busy, interactive_pid):
-                    break
-
-        injected = await asyncio.to_thread(inject_text_to_agy, user_prompt, pid=interactive_pid)
-        if injected:
-            preview = _preview_prompt(user_prompt, 220)
-            session.set_header_info(
-                f"<b>Injected to Desktop Terminal (PID {interactive_pid}):</b>\n"
-                f"&gt; <i>{html.escape(preview)}</i>{busy_note}"
-            )
-
-            watcher: Optional[TranscriptWatcher] = context.application.bot_data.get("watcher")
-            if watcher:
-                watcher.is_enabled = True
-                save_bot_state(sync_enabled=True)
-                if runner.conversation_id:
-                    await watcher.switch_to_conv(runner.conversation_id)
-
-            asyncio.create_task(
-                _verify_injection_progress(
-                    session=session,
-                    pid=interactive_pid,
-                    user_prompt=user_prompt,
-                    timeout_seconds=15.0,
-                )
-            )
-            return
-        else:
-            # Reuse the active message for headless fallback instead of spawning a second stream message
-            reused_session = session
-            reused_session.set_header_info(
-                f"⚠️ <b>Direct injection failed on PID {interactive_pid}.</b> Running in autonomous headless mode..."
-            )
-
-    # 4. Headless execution fallback
-    if runner.is_running:
+    prompt_lock = _get_prompt_lock()
+    if prompt_lock.locked() or runner.is_running:
         await msg.reply_text(
             "⚠️ An Antigravity task is already executing. Send /stop to cancel it first.",
             parse_mode=ParseMode.HTML,
@@ -1542,46 +1549,128 @@ async def handle_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    assert stream_manager is not None
-    session_title = f"Antigravity Session ({runner.conversation_id[:8]}...)" if runner.conversation_id else "Antigravity Session"
-
-    session = reused_session or stream_manager.get_session(chat_id)
-    if not session or not session.is_active:
-        session = await stream_manager.start_session(
-            chat_id=chat_id,
-            title=session_title,
-            initial_status="Started",
-            initial_prompt=_preview_prompt(user_prompt, 120),
-            edit_interval=1.0,
-            buffer_debounce=0.5,
+    async with prompt_lock:
+        # 3. Check if an interactive terminal window is open on desktop for the target session or workspace
+        interactive_pid = await asyncio.to_thread(
+            find_interactive_agy_pid,
+            conv_id=runner.conversation_id,
+            workspace=runner.workspace_dir,
         )
+        reused_session = None
+        if interactive_pid and stream_manager:
+            # Sync to interactive process's active session ID if unbound or updated
+            try:
+                proc_conv = await asyncio.to_thread(get_agy_process_conv_id, psutil.Process(interactive_pid))
+                if proc_conv and (not runner.conversation_id):
+                    await asyncio.to_thread(runner.set_conversation, proc_conv)
+                    await asyncio.to_thread(save_bot_state)
+            except Exception:
+                pass
 
-    result = await runner.execute_prompt(user_prompt, on_chunk=session.feed)
+            session_title = f"Antigravity Live PC Screen (PID {interactive_pid})"
+            session = await stream_manager.start_session(
+                chat_id=chat_id,
+                title=session_title,
+                initial_status="Injecting Prompt...",
+                initial_prompt=_preview_prompt(user_prompt, 120),
+                edit_interval=1.5,
+            )
 
-    # Advance watcher past this headless turn so TranscriptWatcher does not double-send the response
-    watcher = context.application.bot_data.get("watcher")
-    if watcher and runner.conversation_id:
-        await watcher.mark_conv_caught_up(runner.conversation_id)
-    save_bot_state()
+            busy_note = ""
+            if await asyncio.to_thread(is_agy_process_busy, interactive_pid):
+                busy_note = "\n<i>Note: Terminal was busy with active subtasks; waited for idle before injecting.</i>"
+                for _ in range(20):
+                    await asyncio.sleep(0.5)
+                    if not await asyncio.to_thread(is_agy_process_busy, interactive_pid):
+                        break
 
-    if result.is_cancelled:
-        await session.cancel()
-        return
+            injected = await asyncio.to_thread(inject_text_to_agy, user_prompt, pid=interactive_pid)
+            if injected:
+                preview = _preview_prompt(user_prompt, 220)
+                watcher: Optional[TranscriptWatcher] = context.application.bot_data.get("watcher")
+                muted_note = ""
+                if watcher:
+                    if watcher.is_enabled and runner.conversation_id:
+                        await watcher.switch_to_conv(runner.conversation_id)
+                    elif not watcher.is_enabled:
+                        muted_note = "\n<i>(Live PC sync is muted — send /sync to mirror desktop output)</i>"
 
-    if result.error_message:
-        await session.fail(result.error_message)
-        return
+                session.set_header_info(
+                    f"<b>Injected to Desktop Terminal (PID {interactive_pid}):</b>\n"
+                    f"&gt; <i>{html.escape(preview)}</i>{busy_note}{muted_note}"
+                )
 
-    final_text = result.full_output.strip() or "(Task completed with empty output)"
-    conv_footer = f"\n\n<i>Session: <code>{runner.conversation_id}</code></i>" if runner.conversation_id else ""
-    formatted_html = markdown_to_telegram_html(final_text)
+                bg_tasks = context.application.bot_data.setdefault("bg_tasks", set())
+                verify_task = asyncio.create_task(
+                    _verify_injection_progress(
+                        session=session,
+                        pid=interactive_pid,
+                        user_prompt=user_prompt,
+                        timeout_seconds=15.0,
+                    )
+                )
+                bg_tasks.add(verify_task)
+                verify_task.add_done_callback(bg_tasks.discard)
+                return
+            else:
+                # Reuse the active message for headless fallback instead of spawning a second stream message
+                reused_session = session
+                reused_session.set_header_info(
+                    f"⚠️ <b>Direct injection failed on PID {interactive_pid}.</b> Running in autonomous headless mode..."
+                )
 
-    event_notification = f"✅ <b>Task Completed:</b>\n\n{formatted_html}{conv_footer}"
-    await session.complete(
-        final_status="Completed",
-        event_notification=event_notification,
-        full_output=result.full_output,
-    )
+        # 4. Headless execution fallback
+        if runner.is_running:
+            await msg.reply_text(
+                "⚠️ An Antigravity task is already executing. Send /stop to cancel it first.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=QUICK_ACTION_KEYBOARD,
+            )
+            return
+
+        assert stream_manager is not None
+        session_title = f"Antigravity Session ({runner.conversation_id[:8]}...)" if runner.conversation_id else "Antigravity Session"
+
+        session = reused_session or stream_manager.get_session(chat_id)
+        if not session or not session.is_active:
+            session = await stream_manager.start_session(
+                chat_id=chat_id,
+                title=session_title,
+                initial_status="Started",
+                initial_prompt=_preview_prompt(user_prompt, 120),
+                edit_interval=1.5,
+                buffer_debounce=0.5,
+            )
+
+        watcher = context.application.bot_data.get("watcher")
+        if watcher and hasattr(watcher, "begin_bot_turn") and runner.conversation_id:
+            watcher.begin_bot_turn(runner.conversation_id)
+
+        result = await runner.execute_prompt(user_prompt, on_chunk=session.feed)
+
+        # Advance watcher past this headless turn so TranscriptWatcher does not double-send the response
+        if watcher and runner.conversation_id:
+            await watcher.mark_conv_caught_up(runner.conversation_id)
+        await asyncio.to_thread(save_bot_state)
+
+        if result.is_cancelled:
+            await session.cancel()
+            return
+
+        if result.error_message:
+            await session.fail(result.error_message)
+            return
+
+        final_text = result.full_output.strip() or "(Task completed with empty output)"
+        conv_footer = f"\n\n<i>Session: <code>{runner.conversation_id}</code></i>" if runner.conversation_id else ""
+        formatted_html = markdown_to_telegram_html(final_text)
+
+        event_notification = f"✅ <b>Task Completed:</b>\n\n{formatted_html}{conv_footer}"
+        await session.complete(
+            final_status="Completed",
+            event_notification=event_notification,
+            full_output=result.full_output,
+        )
 
 
 def check_single_instance() -> bool:
@@ -1791,20 +1880,70 @@ async def post_init(application: Application):
         watcher.pause()
     watcher.start()
     application.bot_data["watcher"] = watcher
+
+    try:
+        await application.bot.set_my_commands([
+            BotCommand("start", "Welcome & connection overview"),
+            BotCommand("status", "System, CLI, and sync status"),
+            BotCommand("sessions", "List & attach recent sessions"),
+            BotCommand("controls", "Interactive terminal keypad"),
+            BotCommand("screenshot", "Capture desktop or terminal screen"),
+            BotCommand("history", "Recent conversation turns"),
+            BotCommand("logs", "Export session transcript log"),
+            BotCommand("cd", "Browse or switch workspace"),
+            BotCommand("pwd", "Show current workspace"),
+            BotCommand("new", "Start a fresh conversation"),
+            BotCommand("sync", "Toggle live PC sync mirroring"),
+            BotCommand("stop", "Stop active task"),
+        ])
+    except Exception as e:
+        logger.debug(f"Could not register bot commands menu: {e}")
+
+    if not await asyncio.to_thread(runner.check_agy_available):
+        logger.warning(f"Antigravity CLI binary not found at: {runner.agy_path}")
     logger.info("Hybrid streaming manager and transcript mirror watcher active.")
 
 
 async def post_shutdown(application: Application):
+    cancelled_tasks = []
+    for task in list(application.bot_data.get("bg_tasks", set())):
+        if not task.done():
+            task.cancel()
+            cancelled_tasks.append(task)
+    if cancelled_tasks:
+        await asyncio.gather(*cancelled_tasks, return_exceptions=True)
+
     watcher = application.bot_data.get("watcher")
     if watcher:
         watcher.stop()
 
+    if runner.is_running:
+        try:
+            await runner.cancel()
+        except Exception as e:
+            logger.debug(f"Error cancelling active runner on shutdown: {e}")
+
+    mgr = application.bot_data.get("stream_manager") or stream_manager
+    if mgr and hasattr(mgr, "close_all_sessions"):
+        try:
+            await mgr.close_all_sessions()
+        except Exception as e:
+            logger.debug(f"Error closing stream sessions on shutdown: {e}")
+
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Logs unexpected exceptions cleanly without noisy offline stack traces and alerts user on handler errors."""
+    global _last_network_warn_ts, _suppressed_network_warns
     err = context.error
     if isinstance(err, (NetworkError, TimedOut)):
-        logger.warning(f"Transient Telegram network error: {err}")
+        now = time.time()
+        if now - _last_network_warn_ts >= 60.0:
+            suppressed_note = f" ({_suppressed_network_warns} repeated offline errors suppressed)" if _suppressed_network_warns else ""
+            logger.warning(f"Transient Telegram network error: {err}{suppressed_note}")
+            _last_network_warn_ts = now
+            _suppressed_network_warns = 0
+        else:
+            _suppressed_network_warns += 1
         return
 
     logger.error("Unhandled exception occurred:", exc_info=err)
@@ -1825,7 +1964,11 @@ def run_bot():
         pin = get_or_create_pairing_pin()
         msg = f"Bot unclaimed (Setup Mode). One-time pairing PIN: {pin} (send /claim {pin} in Telegram)"
         logger.info(msg)
-        print(f"\n[SETUP MODE] {msg}\n")
+        if sys.stdout is not None and hasattr(sys.stdout, "write"):
+            try:
+                print(f"\n[SETUP MODE] {msg}\n")
+            except OSError:
+                pass
 
     request_config = HTTPXRequest(
         connection_pool_size=16,
@@ -1884,9 +2027,13 @@ def main():
     configure_logging()
 
     if not check_single_instance():
-        print("\n====================================================")
-        print("  [!] Antigravity Telegram Bot is already running.")
-        print("====================================================")
+        if sys.stdout is not None and hasattr(sys.stdout, "write"):
+            try:
+                print("\n====================================================")
+                print("  [!] Antigravity Telegram Bot is already running.")
+                print("====================================================")
+            except OSError:
+                pass
         sys.exit(2)
 
     if not BOT_TOKEN:

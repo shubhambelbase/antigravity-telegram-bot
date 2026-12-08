@@ -49,3 +49,22 @@ def test_sanitize_secrets():
     assert "github_pat_" not in redacted3
     assert "AKIAIOSFODNN7EXAMPLE" not in redacted3
     assert "eyJhbGci" not in redacted3
+
+    extra = (
+        "SLACK=xoxb-1234567890-abcdef123456 "
+        "STRIPE=sk_live_1234567890abcdef1234 "
+        "-----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----"
+    )
+    redacted4 = sanitize_secrets(extra)
+    assert "xoxb-" not in redacted4
+    assert "sk_live_" not in redacted4
+    assert "BEGIN RSA PRIVATE KEY" not in redacted4
+    assert "[REDACTED_PRIVATE_KEY]" in redacted4
+
+
+def test_markdown_to_telegram_html_links_quotes_and_strike():
+    md = "> Quoted line 1\n> Quoted line 2\n\nSee [Docs](https://example.com/a?x=1&y=2) and ~~old~~."
+    res = markdown_to_telegram_html(md)
+    assert "<blockquote>Quoted line 1\nQuoted line 2</blockquote>" in res
+    assert '<a href="https://example.com/a?x=1&amp;y=2">Docs</a>' in res
+    assert "<s>old</s>" in res

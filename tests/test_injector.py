@@ -152,3 +152,29 @@ def test_is_agy_process_busy_ignores_mcp_servers(monkeypatch):
 
     monkeypatch.setattr("execution.console_injector.psutil.Process", FakeProc)
     assert is_agy_process_busy(pid=1234) is False
+
+
+def test_non_ascii_char_uses_zero_vk_when_unmapped():
+    down, up = _build_char_records("é")
+    assert down.Event.KeyEvent.UnicodeChar == "é"
+    assert down.Event.KeyEvent.wVirtualKeyCode == 0
+    assert bool(up.Event.KeyEvent.bKeyDown) is False
+
+
+def test_get_conversation_workspace_map(monkeypatch, tmp_path):
+    import json
+    from execution import console_injector
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    fake_home = tmp_path / "home"
+    ag_dir = fake_home / ".gemini" / "antigravity-cli"
+    ag_dir.mkdir(parents=True)
+    hist = ag_dir / "history.jsonl"
+    hist.write_text(
+        json.dumps({"conversationId": "c1", "workspace": str(ws)}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(console_injector.os.path, "expanduser", lambda p: str(hist) if "history.jsonl" in p else p)
+    mapping = console_injector.get_conversation_workspace_map()
+    assert mapping == {"c1": str(ws)}

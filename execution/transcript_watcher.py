@@ -10,9 +10,12 @@ import html
 import json
 import logging
 import os
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+MAX_INITIAL_SCAN_BYTES = 2 * 1024 * 1024  # 2 MiB tail cap when attaching to huge transcripts
+MAX_TRACKED_CONVS = 50
 
 
 def extract_clean_user_content(raw: str) -> str:
@@ -110,9 +113,18 @@ class TranscriptWatcher:
         self._current_conv_id: Optional[str] = None
         # Per-conversation state prevents cursor thrashing and duplicate replays when multiple sessions run
         self._conv_states: Dict[str, Dict[str, Any]] = {}
+        self._state_lock = asyncio.Lock()
+        self._suppressed_convs: Set[str] = set()
 
     def _get_state(self, conv_id: str) -> Dict[str, Any]:
         if conv_id not in self._conv_states:
+            if len(self._conv_states) >= MAX_TRACKED_CONVS:
+                # Evict oldest uninitialized/inactive conversation states
+                for old_id in list(self._conv_states.keys()):
+                    if old_id != self._current_conv_id and old_id not in self._suppressed_convs:
+                        self._conv_states.pop(old_id, None)
+                        if len(self._conv_states) < MAX_TRACKED_CONVS:
+                            break
             self._conv_states[conv_id] = {
                 "offset": 0,
                 "step_index": -1,
@@ -172,6 +184,23 @@ class TranscriptWatcher:
             state["initialized"] = True
         logger.info("TranscriptWatcher resumed (live sync enabled).")
 
+    async def resume_async(self):
+        """Non-blocking variant of resume() for async handlers."""
+        async with self._state_lock:
+            self.is_enabled = True
+            conv_id = await asyncio.to_thread(self.get_active_conv_id)
+            if conv_id:
+                state = self._get_state(conv_id)
+                path = self._get_transcript_path(conv_id)
+                if os.path.isfile(path):
+                    end_offset, highest_step = await asyncio.to_thread(self._scan_eof_state, path)
+                    state["offset"] = end_offset
+                    if highest_step > state["step_index"]:
+                        state["step_index"] = highest_step
+                state["bullets"] = []
+                state["initialized"] = True
+        logger.info("TranscriptWatcher resumed (live sync enabled).")
+
     def _get_transcript_path(self, conv_id: str) -> str:
         return os.path.join(self.brain_dir, conv_id, ".system_generated", "logs", "transcript.jsonl")
 
@@ -179,33 +208,49 @@ class TranscriptWatcher:
         """Switches active tracked conversation; initializes cursor only if not previously tracked."""
         if not conv_id:
             return
-        self._current_conv_id = conv_id
-        state = self._get_state(conv_id)
-        if not state["initialized"]:
-            await self._init_tracking_for_conv(conv_id)
+        async with self._state_lock:
+            self._current_conv_id = conv_id
+            state = self._get_state(conv_id)
+            if not state["initialized"]:
+                await self._init_tracking_for_conv(conv_id)
+
+    def begin_bot_turn(self, conv_id: Optional[str]) -> None:
+        """Marks a conversation as currently owned by a headless bot turn until mark_conv_caught_up()."""
+        if conv_id:
+            self._suppressed_convs.add(conv_id)
 
     async def mark_conv_caught_up(self, conv_id: Optional[str]):
         """Advances cursor to EOF for a conversation after a headless bot turn to prevent duplicate mirroring."""
         if not conv_id:
             return
-        state = self._get_state(conv_id)
-        path = self._get_transcript_path(conv_id)
-        if os.path.isfile(path):
-            end_offset, highest_step = await asyncio.to_thread(self._scan_eof_state, path)
-            state["offset"] = end_offset
-            if highest_step > state["step_index"]:
-                state["step_index"] = highest_step
-        state["bullets"] = []
-        state["initialized"] = True
+        self._suppressed_convs.add(conv_id)
+        try:
+            async with self._state_lock:
+                state = self._get_state(conv_id)
+                path = self._get_transcript_path(conv_id)
+                if os.path.isfile(path):
+                    end_offset, highest_step = await asyncio.to_thread(self._scan_eof_state, path)
+                    state["offset"] = end_offset
+                    if highest_step > state["step_index"]:
+                        state["step_index"] = highest_step
+                state["bullets"] = []
+                state["initialized"] = True
+        finally:
+            self._suppressed_convs.discard(conv_id)
 
     @staticmethod
     def _scan_eof_state(path: str) -> Tuple[int, int]:
         highest_step = -1
         offset = 0
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.strip():
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                if size > MAX_INITIAL_SCAN_BYTES:
+                    f.seek(size - MAX_INITIAL_SCAN_BYTES)
+                    f.readline()  # Discard partial first line at seek boundary
+                for raw_line in f:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
                         continue
                     try:
                         d = json.loads(line)
@@ -224,20 +269,25 @@ class TranscriptWatcher:
 
     @staticmethod
     def _scan_initial_state(path: str) -> Tuple[int, int, Optional[int]]:
-        """Scans transcript on first attach to resume an active turn or start at EOF."""
+        """Scans transcript tail on first attach to resume an active turn or start at EOF."""
         last_user_offset = 0
         last_user_step = -1
         has_completed_model = False
         highest_step = -1
         eof_offset = 0
 
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > MAX_INITIAL_SCAN_BYTES:
+                f.seek(size - MAX_INITIAL_SCAN_BYTES)
+                f.readline()  # Discard partial first line at seek boundary
             while True:
                 line_offset = f.tell()
-                line = f.readline()
-                if not line:
+                raw_line = f.readline()
+                if not raw_line:
                     break
-                if not line.strip():
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
                     continue
                 try:
                     d = json.loads(line)
@@ -264,7 +314,7 @@ class TranscriptWatcher:
 
     @staticmethod
     def _read_new_lines(path: str, last_offset: int) -> Tuple[List[str], int]:
-        """Reads newly flushed complete lines from transcript.jsonl without blocking the event loop."""
+        """Reads newly flushed complete lines from transcript.jsonl using exact raw byte offsets."""
         if not os.path.isfile(path):
             return [], last_offset
 
@@ -275,15 +325,22 @@ class TranscriptWatcher:
         if current_size <= last_offset:
             return [], last_offset
 
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, "rb") as f:
             f.seek(last_offset)
-            new_lines = f.readlines()
-            if new_lines and not new_lines[-1].endswith("\n"):
-                incomplete = new_lines.pop()
-                new_offset = f.tell() - len(incomplete.encode("utf-8", errors="replace"))
-            else:
-                new_offset = f.tell()
-        return new_lines, new_offset
+            data = f.read()
+
+        if not data:
+            return [], last_offset
+
+        last_nl = data.rfind(b"\n")
+        if last_nl == -1:
+            # Partial line still being written; wait until newline arrives
+            return [], last_offset
+
+        complete_bytes = data[: last_nl + 1]
+        new_offset = last_offset + len(complete_bytes)
+        complete_text = complete_bytes.decode("utf-8", errors="replace")
+        return complete_text.splitlines(keepends=True), new_offset
 
     async def _init_tracking_for_conv(self, conv_id: str):
         self._current_conv_id = conv_id
@@ -315,29 +372,32 @@ class TranscriptWatcher:
                     await asyncio.sleep(1.0)
                     continue
 
-                conv_id = await asyncio.to_thread(self.get_active_conv_id)
-                if not conv_id:
+                async with self._state_lock:
+                    conv_id = await asyncio.to_thread(self.get_active_conv_id)
+                    if not conv_id:
+                        new_lines = []
+                    else:
+                        state = self._get_state(conv_id)
+                        if not state["initialized"]:
+                            await self._init_tracking_for_conv(conv_id)
+                        else:
+                            self._current_conv_id = conv_id
+
+                        path = self._get_transcript_path(conv_id)
+                        if not os.path.isfile(path):
+                            new_lines = []
+                        else:
+                            prev_offset = state["offset"]
+                            new_lines, new_offset = await asyncio.to_thread(self._read_new_lines, path, prev_offset)
+                            if new_offset < prev_offset:
+                                # File truncated/rotated
+                                state["step_index"] = -1
+                                state["bullets"] = []
+                            state["offset"] = new_offset
+
+                if not conv_id or not new_lines:
                     await asyncio.sleep(1.0)
                     continue
-
-                state = self._get_state(conv_id)
-                if not state["initialized"]:
-                    await self._init_tracking_for_conv(conv_id)
-                else:
-                    self._current_conv_id = conv_id
-
-                path = self._get_transcript_path(conv_id)
-                if not os.path.isfile(path):
-                    await asyncio.sleep(1.0)
-                    continue
-
-                prev_offset = state["offset"]
-                new_lines, new_offset = await asyncio.to_thread(self._read_new_lines, path, prev_offset)
-                if new_offset < prev_offset:
-                    # File truncated/rotated
-                    state["step_index"] = -1
-                    state["bullets"] = []
-                state["offset"] = new_offset
 
                 for line in new_lines:
                     if not line.strip():
@@ -351,7 +411,7 @@ class TranscriptWatcher:
                             state["step_index"] = step_index
 
                         # Skip emitting callbacks if headless bot turn owns this execution
-                        if self.is_bot_running():
+                        if self.is_bot_running() or conv_id in self._suppressed_convs:
                             continue
 
                         source = record.get("source")

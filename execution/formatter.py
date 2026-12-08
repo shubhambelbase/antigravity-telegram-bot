@@ -15,6 +15,9 @@ API_KEY_PATTERNS = [
     (re.compile(r"\b(?:gh[pousr]_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,})\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b[rs]k_(?:live|test)_[0-9A-Za-z]{16,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{20,}"), r"\1[REDACTED_API_KEY]"),
 ]
 
@@ -64,15 +67,37 @@ def markdown_to_telegram_html(text: str) -> str:
     # Match `code`
     text = re.sub(r"`([^`\n]+)`", replace_inline_code, text)
 
+    links: List[str] = []
+
+    def replace_link(match: re.Match) -> str:
+        label = html.escape(match.group(1))
+        url = match.group(2).strip()
+        if not url.lower().startswith(("http://", "https://")):
+            return match.group(0)
+        idx = len(links)
+        safe_url = html.escape(url, quote=True)
+        links.append(f'<a href="{safe_url}">{label}</a>')
+        return f"\x00LN{idx}\x00"
+
+    # Match [label](https://...)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", replace_link, text)
+
     # HTML escape the remaining body text
     text = html.escape(text)
 
     # Convert Markdown headers (# Header) to bold
     text = re.sub(r"^(?:#{1,6})\s+(.+)$", r"<b>\1</b>", text, flags=re.MULTILINE)
 
+    # Convert Markdown blockquotes (> quote)
+    text = re.sub(r"^&gt;\s?(.*)$", r"<blockquote>\1</blockquote>", text, flags=re.MULTILINE)
+    text = text.replace("</blockquote>\n<blockquote>", "\n")
+
     # Convert **bold** or __bold__ to <b>...</b>
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text)
+
+    # Convert ~~strike~~ to <s>...</s>
+    text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text)
 
     # Convert *italic* or _italic_ to <i>...</i> (avoid mangling path segments or snake_case)
     text = re.sub(r"(?<!\w)\*([^\*\n]+?)\*(?!\w)", r"<i>\1</i>", text)
@@ -84,5 +109,8 @@ def markdown_to_telegram_html(text: str) -> str:
 
     for idx, ic in enumerate(inline_codes):
         text = text.replace(f"\x00IC{idx}\x00", ic)
+
+    for idx, ln in enumerate(links):
+        text = text.replace(f"\x00LN{idx}\x00", ln)
 
     return text

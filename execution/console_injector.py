@@ -158,28 +158,33 @@ def get_agy_process_conv_id(proc: psutil.Process) -> Optional[str]:
     return None
 
 
-def get_workspace_for_conversation(conv_id: str) -> Optional[str]:
-    """Looks up the workspace directory associated with a conversation UUID from history.jsonl."""
+def get_conversation_workspace_map() -> Dict[str, str]:
+    """Builds a conversationId -> workspace map in a single pass over history.jsonl."""
+    mapping: Dict[str, str] = {}
     history_path = os.path.expanduser("~/.gemini/antigravity-cli/history.jsonl")
     if not os.path.isfile(history_path):
-        return None
+        return mapping
     try:
         with open(history_path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-        for line in reversed(lines):
-            if not line.strip():
-                continue
-            try:
-                entry = json.loads(line)
-                if entry.get("conversationId") == conv_id:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                    cid = entry.get("conversationId")
                     ws = entry.get("workspace")
-                    if ws and os.path.isdir(ws):
-                        return ws
-            except Exception:
-                pass
+                    if cid and ws and os.path.isdir(ws):
+                        mapping[cid] = ws
+                except Exception:
+                    pass
     except Exception as e:
         logger.debug(f"Error reading history.jsonl: {e}")
-    return None
+    return mapping
+
+
+def get_workspace_for_conversation(conv_id: str) -> Optional[str]:
+    """Looks up the workspace directory associated with a conversation UUID from history.jsonl."""
+    return get_conversation_workspace_map().get(conv_id)
 
 
 def _paths_match(p1: str, p2: str) -> bool:
@@ -344,7 +349,7 @@ def _get_input_records_for_char(ch: str):
                 ctrl_state |= 0x0002  # LEFT_ALT_PRESSED
             scan = user32.MapVirtualKeyW(vk, 0)
         else:
-            vk = ord(ch.upper()) if ch.isalnum() else 0
+            vk = ord(ch.upper()) if (ch.isascii() and ch.isalnum()) else 0
             scan = 0
             ctrl_state = 0
 
@@ -375,7 +380,12 @@ def _build_char_records(ch: str):
     return pairs[0]
 
 
-def _in_process_inject_text(clean_text: str, target_pid: int, submit: bool = True) -> tuple[bool, Optional[str], int]:
+def _in_process_inject_text(
+    clean_text: str,
+    target_pid: int,
+    submit: bool = True,
+    focus_window: bool = False,
+) -> tuple[bool, Optional[str], int]:
     """Executes raw Win32 AttachConsole + WriteConsoleInputW for text. Intended to run in worker subprocess."""
     if not kernel32 or not user32:
         return False, "Console injection is only supported on Windows.", 0
@@ -400,13 +410,14 @@ def _in_process_inject_text(clean_text: str, target_pid: int, submit: bool = Tru
 
         h_conin = None
         try:
-            hwnd = kernel32.GetConsoleWindow()
-            if hwnd:
-                try:
-                    user32.AllowSetForegroundWindow(target_pid)
-                    user32.SetForegroundWindow(hwnd)
-                except Exception:
-                    pass
+            if focus_window:
+                hwnd = kernel32.GetConsoleWindow()
+                if hwnd:
+                    try:
+                        user32.AllowSetForegroundWindow(target_pid)
+                        user32.SetForegroundWindow(hwnd)
+                    except Exception:
+                        pass
 
             h_conin = kernel32.CreateFileW(
                 "CONIN$",
@@ -421,17 +432,21 @@ def _in_process_inject_text(clean_text: str, target_pid: int, submit: bool = Tru
                 err_message = "Failed to open CONIN$ for console writing."
             else:
                 written_count = wintypes.DWORD()
-                pair_type = INPUT_RECORD * 2
+                batch_chars = 16
+                flat_records = [rec for pair in input_records for rec in pair]
+                chunk_size = batch_chars * 2
 
-                for rec_down, rec_up in input_records:
-                    pair = pair_type(rec_down, rec_up)
-                    ok = kernel32.WriteConsoleInputW(h_conin, pair, 2, ctypes.byref(written_count))
-                    if ok and written_count.value == 2:
-                        total_chars_written += 1
+                for offset in range(0, len(flat_records), chunk_size):
+                    chunk = flat_records[offset : offset + chunk_size]
+                    arr_type = INPUT_RECORD * len(chunk)
+                    arr = arr_type(*chunk)
+                    ok = kernel32.WriteConsoleInputW(h_conin, arr, len(chunk), ctypes.byref(written_count))
+                    if ok and written_count.value == len(chunk):
+                        total_chars_written += len(chunk) // 2
                     else:
-                        err_message = f"WriteConsoleInputW wrote {written_count.value}/2 records."
+                        err_message = f"WriteConsoleInputW wrote {written_count.value}/{len(chunk)} records."
                         break
-                    time.sleep(0.003)
+                    time.sleep(0.01)
 
                 if total_chars_written == len(input_records) and total_chars_written > 0:
                     if submit:

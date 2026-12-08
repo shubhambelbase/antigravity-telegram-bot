@@ -295,3 +295,65 @@ def test_transcript_watcher_mark_caught_up_and_resume(tmp_path):
         assert watcher._get_state(conv_id)["step_index"] == 4
 
     asyncio.run(run_test())
+
+
+def test_watcher_read_new_lines_invalid_utf8_offset(tmp_path):
+    transcript = tmp_path / "transcript.jsonl"
+    # Invalid UTF-8 byte 0xFF followed by partial second line without newline
+    transcript.write_bytes(b'{"step_index": 1, "raw": "\xff"}\n{"step_index": 2')
+
+    lines1, offset1 = TranscriptWatcher._read_new_lines(str(transcript), 0)
+    assert len(lines1) == 1
+    assert offset1 == len(b'{"step_index": 1, "raw": "\xff"}\n')
+
+    # Finish second line
+    with open(transcript, "ab") as f:
+        f.write(b', "ok": true}\n')
+
+    lines2, offset2 = TranscriptWatcher._read_new_lines(str(transcript), offset1)
+    assert len(lines2) == 1
+    assert json.loads(lines2[0])["step_index"] == 2
+    assert offset2 == transcript.stat().st_size
+
+
+def test_watcher_suppressed_conv_prevents_duplicate(tmp_path):
+    async def run_test():
+        conv_id = "conv-suppressed-4444"
+        logs_dir = tmp_path / conv_id / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        transcript_file = logs_dir / "transcript.jsonl"
+        transcript_file.write_text("", encoding="utf-8")
+
+        model_turns = []
+
+        async def on_user(c_id, text):
+            pass
+
+        async def on_model(c_id, content, bullets):
+            model_turns.append(content)
+
+        watcher = TranscriptWatcher(
+            brain_dir=str(tmp_path),
+            get_active_conv_id=lambda: conv_id,
+            is_bot_running=lambda: False,
+            on_user_turn=on_user,
+            on_model_turn=on_model,
+        )
+        watcher.begin_bot_turn(conv_id)
+        transcript_file.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Should not duplicate",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        watcher.start()
+        await asyncio.sleep(1.2)
+        await watcher.mark_conv_caught_up(conv_id)
+        await asyncio.sleep(1.2)
+        watcher.stop()
+        assert model_turns == []
+
+    asyncio.run(run_test())

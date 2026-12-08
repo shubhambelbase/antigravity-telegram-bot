@@ -276,3 +276,133 @@ def test_global_error_handler_behavior():
         assert "[REDACTED_API_KEY]" in sent_text
 
     asyncio.run(_run())
+
+
+def test_check_auth_rejects_non_private_chat(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(telegram_bot, "ALLOWED_USER_IDS", {12345})
+        upd = _make_update(user_id=12345)
+        upd.effective_chat = SimpleNamespace(id=-100999, type="group")
+        assert await telegram_bot.check_auth(upd) is False
+
+    asyncio.run(_run())
+
+
+def test_claim_rate_limits_after_repeated_failures(monkeypatch, tmp_path):
+    async def _run():
+        env_file = tmp_path / ".env"
+        env_file.write_text("TELEGRAM_BOT_TOKEN=tok\nALLOWED_TELEGRAM_USER_IDS=\n", encoding="utf-8")
+        monkeypatch.setattr(telegram_bot, "DOTENV_PATH", str(env_file))
+        monkeypatch.setattr(telegram_bot, "ALLOWED_USER_IDS", set())
+        monkeypatch.setattr(telegram_bot, "_active_pairing_pin", None)
+        monkeypatch.delenv("PAIRING_PIN", raising=False)
+
+        first_pin = telegram_bot.get_or_create_pairing_pin()
+        for _ in range(5):
+            upd = _make_update(user_id=888)
+            await telegram_bot.cmd_claim(upd, _make_context(["000000"]))
+
+        # 6th attempt should be locked out even with the old PIN, and PIN rotated
+        upd_locked = _make_update(user_id=888)
+        await telegram_bot.cmd_claim(upd_locked, _make_context([first_pin]))
+        assert 888 not in telegram_bot.ALLOWED_USER_IDS
+        assert "Too many failed pairing attempts" in upd_locked.message.reply_text.call_args.args[0]
+
+    asyncio.run(_run())
+
+
+def test_handle_prompt_blocks_concurrent_prompts(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(telegram_bot, "ALLOWED_USER_IDS", {12345})
+        monkeypatch.setattr(telegram_bot, "find_interactive_agy_pid", lambda **kw: None)
+
+        fake_session = MagicMock()
+        fake_session.is_active = True
+        fake_session.feed = MagicMock()
+        fake_session.complete = AsyncMock()
+        fake_mgr = MagicMock()
+        fake_mgr.get_session.return_value = None
+        fake_mgr.start_session = AsyncMock(return_value=fake_session)
+        monkeypatch.setattr(telegram_bot, "stream_manager", fake_mgr)
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_execute(prompt, on_chunk=None):
+            started.set()
+            await release.wait()
+            return SimpleNamespace(is_cancelled=False, error_message=None, full_output="done", conversation_id="c1")
+
+        monkeypatch.setattr(telegram_bot.runner, "execute_prompt", slow_execute)
+
+        upd1 = _make_update(user_id=12345, text="first prompt")
+        upd2 = _make_update(user_id=12345, text="second prompt")
+        t1 = asyncio.create_task(telegram_bot.handle_prompt(upd1, _make_context()))
+        await started.wait()
+        await telegram_bot.handle_prompt(upd2, _make_context())
+        release.set()
+        await t1
+
+        assert fake_mgr.start_session.await_count == 1
+        assert "already executing" in upd2.message.reply_text.call_args.args[0]
+
+    asyncio.run(_run())
+
+
+def test_handle_prompt_preserves_mute_on_injection(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(telegram_bot, "ALLOWED_USER_IDS", {12345})
+        monkeypatch.setattr(telegram_bot, "find_interactive_agy_pid", lambda **kw: 4321)
+        monkeypatch.setattr(telegram_bot, "get_agy_process_conv_id", lambda proc: None)
+        monkeypatch.setattr(telegram_bot, "is_agy_process_busy", lambda pid: False)
+        monkeypatch.setattr(telegram_bot, "inject_text_to_agy", lambda text, **kw: True)
+
+        fake_session = MagicMock()
+        fake_session.is_active = True
+        fake_session.set_header_info = MagicMock()
+        fake_mgr = MagicMock()
+        fake_mgr.start_session = AsyncMock(return_value=fake_session)
+        monkeypatch.setattr(telegram_bot, "stream_manager", fake_mgr)
+
+        fake_watcher = MagicMock()
+        fake_watcher.is_enabled = False
+        fake_watcher.switch_to_conv = AsyncMock()
+        ctx = _make_context()
+        ctx.application.bot_data["watcher"] = fake_watcher
+
+        upd = _make_update(user_id=12345, text="run check")
+        await telegram_bot.handle_prompt(upd, ctx)
+
+        # Cancel background verify task cleanly
+        for t in list(ctx.application.bot_data.get("bg_tasks", set())):
+            t.cancel()
+
+        assert fake_watcher.is_enabled is False
+        header_arg = fake_session.set_header_info.call_args.args[0]
+        assert "Live PC sync is muted" in header_arg
+
+    asyncio.run(_run())
+
+
+def test_post_shutdown_cancels_runner_and_closes_streams(monkeypatch):
+    async def _run():
+        fake_watcher = MagicMock()
+        fake_watcher.stop = MagicMock()
+        fake_mgr = MagicMock()
+        fake_mgr.close_all_sessions = AsyncMock()
+
+        monkeypatch.setattr(telegram_bot.runner, "_starting", True)
+        cancel_mock = AsyncMock(return_value=True)
+        monkeypatch.setattr(telegram_bot.runner, "cancel", cancel_mock)
+
+        bg_task = asyncio.create_task(asyncio.sleep(10))
+        app = SimpleNamespace(bot_data={"watcher": fake_watcher, "stream_manager": fake_mgr, "bg_tasks": {bg_task}})
+        await telegram_bot.post_shutdown(app)
+        monkeypatch.setattr(telegram_bot.runner, "_starting", False)
+
+        fake_watcher.stop.assert_called_once()
+        cancel_mock.assert_awaited_once()
+        fake_mgr.close_all_sessions.assert_awaited_once()
+        assert bg_task.cancelled() or bg_task.done()
+
+    asyncio.run(_run())
